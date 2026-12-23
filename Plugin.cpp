@@ -152,13 +152,16 @@ struct HostedApp
 };
 
 // ===== Processor: audio passes through untouched =====
-class Processor : public juce::AudioProcessor
+class Processor : public juce::AudioProcessor, private juce::Timer
 {
 public:
     Processor() : AudioProcessor (BusesProperties()
                       .withInput ("In", juce::AudioChannelSet::stereo())
-                      .withOutput ("Out", juce::AudioChannelSet::stereo())) {}
-    ~Processor() override { app.release(); }
+                      .withOutput ("Out", juce::AudioChannelSet::stereo())) { startTimerHz (30); }
+    ~Processor() override { stopTimer(); app.release(); }
+
+    // Sends a marker at the current song position to Blender
+    void addMarker() { markerTime = seconds.load(); ++markerId; }
 
     HostedApp app;
     juce::String exePath, args;
@@ -166,7 +169,19 @@ public:
     const juce::String getName() const override { return "AppHost"; }
     void prepareToPlay (double, int) override {}
     void releaseResources() override {}
-    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override {}
+    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
+    {
+        level = buffer.getMagnitude (0, buffer.getNumSamples());
+
+        if (auto* head = getPlayHead())
+            if (auto pos = head->getPosition())
+            {
+                if (auto v = pos->getBpm())           bpm = *v;
+                if (auto v = pos->getTimeInSeconds()) seconds = *v;
+                if (auto v = pos->getTimeSignature()) { num = v->numerator; den = v->denominator; }
+                playing = pos->getIsPlaying();
+            }
+    }
     double getTailLengthSeconds() const override { return 0; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
@@ -194,6 +209,29 @@ public:
             args = xml->getStringAttribute ("args");
         }
     }
+
+private:
+    // FL Studio data, sent to Blender on this computer only (127.0.0.1)
+    void timerCallback() override
+    {
+        const auto msg = "{\"bpm\":" + juce::String (bpm.load(), 3)
+                       + ",\"seconds\":" + juce::String (seconds.load(), 4)
+                       + ",\"playing\":" + juce::String (playing.load() ? 1 : 0)
+                       + ",\"num\":" + juce::String (num.load())
+                       + ",\"den\":" + juce::String (den.load())
+                       + ",\"level\":" + juce::String (level.load(), 4)
+                       + ",\"marker\":" + juce::String (markerId)
+                       + ",\"markerTime\":" + juce::String (markerTime, 4) + "}";
+        socket.write ("127.0.0.1", 9123, msg.toRawUTF8(), (int) msg.getNumBytesAsUTF8());
+    }
+
+    juce::DatagramSocket socket;
+    std::atomic<double> bpm { 120.0 }, seconds { 0.0 };
+    std::atomic<float> level { 0.0f };
+    std::atomic<bool> playing { false };
+    std::atomic<int> num { 4 }, den { 4 };
+    int markerId = 0;
+    double markerTime = 0.0;
 };
 
 // ===== Editor =====
@@ -202,7 +240,7 @@ class Editor : public juce::AudioProcessorEditor, private juce::Timer
 public:
     explicit Editor (Processor& p) : AudioProcessorEditor (p), proc (p)
     {
-        for (auto* c : std::initializer_list<juce::Component*> { &browse, &launch, &release, &argsBox, &status })
+        for (auto* c : std::initializer_list<juce::Component*> { &browse, &launch, &release, &marker, &argsBox, &status })
             addAndMakeVisible (c);
 
         argsBox.setTextToShowWhenEmpty ("Arguments (optional)", juce::Colours::grey);
@@ -228,6 +266,7 @@ public:
                             juce::dontSendNotification);
         };
         release.onClick = [this] { proc.app.release(); };
+        marker.onClick = [this] { proc.addMarker(); };
 
         setResizable (true, true);
         setResizeLimits (500, 300, 2560, 1440);
@@ -250,6 +289,7 @@ public:
         browse.setBounds (top.removeFromLeft (90));
         launch.setBounds (top.removeFromLeft (90));
         release.setBounds (top.removeFromLeft (90));
+        marker.setBounds (top.removeFromLeft (80));
         argsBox.setBounds (top.removeFromLeft (top.getWidth() / 2).reduced (4, 0));
         status.setBounds (top);
         place();
@@ -317,7 +357,7 @@ private:
 
     Processor& proc;
     HWND hooked = nullptr;
-    juce::TextButton browse { "Browse..." }, launch { "Launch" }, release { "Release" };
+    juce::TextButton browse { "Browse..." }, launch { "Launch" }, release { "Release" }, marker { "Marker" };
     juce::TextEditor argsBox;
     juce::Label status;
     std::unique_ptr<juce::FileChooser> chooser;
